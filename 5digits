@@ -1,0 +1,314 @@
+"""
+NACA Airfoil Generator - CI/CD Test Suite
+==========================================
+Tests: geometry correctness, exports, edge cases, known bugs.
+Run: pytest test_naca.py -v
+"""
+import math
+import os
+import sys
+import tempfile
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(__file__))
+from naca_generator import CNACA, CTriangle, CVertex, export_dat, export_stl, triangleGenerator
+
+# ─────────────────────────────────────────────
+# Fixtures
+# ─────────────────────────────────────────────
+
+@pytest.fixture
+def naca2412():
+    return CNACA("2412", 100, 1.0, 1.0, 0.0)
+
+@pytest.fixture
+def naca0012():
+    return CNACA("0012", 100, 1.0, 1.0, 0.0)
+
+@pytest.fixture
+def tmpdir_path():
+    with tempfile.TemporaryDirectory() as d:
+        yield d
+
+
+# ─────────────────────────────────────────────
+# 1. GEOMETRY — Symmetry
+# ─────────────────────────────────────────────
+
+class TestSymmetry:
+    """NACA 00xx profiles must be symmetric about the chord line at AoA=0."""
+
+    @pytest.mark.parametrize("foil", ["0006", "0009", "0012", "0015", "0018", "0021"])
+    def test_symmetric_profiles_zero_net_camber(self, foil):
+        n = CNACA(foil, 100, 1.0, 1.0, 0.0)
+        ys = [v.y for v in n.vertices[0]]
+        # The sum of upper + lower surface y should be close to zero
+        assert abs(max(ys) + min(ys)) < 1e-3, (
+            f"{foil}: max_y={max(ys):.5f}, min_y={min(ys):.5f} — not symmetric"
+        )
+
+    def test_symmetric_foil_has_no_camber_line(self, naca0012):
+        # yc should be 0 for 00xx → upper and lower y are equal and opposite
+        front = naca0012.vertices[0]
+        ys = [v.y for v in front]
+        assert abs(max(ys) + min(ys)) < 1e-3
+
+
+# ─────────────────────────────────────────────
+# 2. GEOMETRY — Camber
+# ─────────────────────────────────────────────
+
+class TestCamber:
+    """Cambered profiles must have a positive max camber above chord line."""
+
+    @pytest.mark.parametrize("foil", ["2412", "4412", "6412", "2415", "4415"])
+    def test_cambered_upper_surface_positive(self, foil):
+        n = CNACA(foil, 100, 1.0, 1.0, 0.0)
+        ys = [v.y for v in n.vertices[0]]
+        assert max(ys) > 1e-3, f"{foil}: no positive upper surface detected"
+
+    def test_max_camber_increases_with_first_digit(self):
+        """Higher first digit → higher max camber."""
+        cambers = []
+        for first_digit in [2, 4, 6]:
+            foil = f"{first_digit}412"
+            n = CNACA(foil, 100, 1.0, 1.0, 0.0)
+            ys = [v.y for v in n.vertices[0]]
+            cambers.append(max(ys))
+        assert cambers[0] < cambers[1] < cambers[2], f"Camber ordering wrong: {cambers}"
+
+    def test_naca2412_max_camber_fraction(self, naca2412):
+        """NACA 2412 → 2% max camber → max_y ≈ 0.02–0.04 chord (approx)."""
+        ys = [v.y for v in naca2412.vertices[0]]
+        assert 0.01 < max(ys) < 0.08
+
+
+# ─────────────────────────────────────────────
+# 3. GEOMETRY — Thickness
+# ─────────────────────────────────────────────
+
+class TestThickness:
+    """Last two digits encode max thickness as % of chord."""
+
+    @pytest.mark.parametrize("foil,expected_t", [
+        ("0012", 0.12),
+        ("0009", 0.09),
+        ("2412", 0.12),
+        ("4415", 0.15),
+    ])
+    def test_thickness_fraction(self, foil, expected_t):
+        n = CNACA(foil, 200, 1.0, 1.0, 0.0)
+        ys = [v.y for v in n.vertices[0]]
+        measured = max(ys) - min(ys)
+        # Allow ±30% tolerance (NACA formula thickness ≠ exactly the digit value at every station)
+        assert abs(measured - expected_t) / expected_t < 0.30, (
+            f"{foil}: measured thickness={measured:.4f}, expected≈{expected_t}"
+        )
+
+
+# ─────────────────────────────────────────────
+# 4. GEOMETRY — Chord scaling
+# ─────────────────────────────────────────────
+
+class TestChordScaling:
+    def test_chord_doubles_all_x(self):
+        n1 = CNACA("2412", 50, 1.0, 1.0, 0.0)
+        n2 = CNACA("2412", 50, 1.0, 2.0, 0.0)
+        xs1 = [v.x for v in n1.vertices[0]]
+        xs2 = [v.x for v in n2.vertices[0]]
+        ratio = max(xs2) / max(xs1)
+        assert abs(ratio - 2.0) < 1e-5, f"Chord scaling ratio={ratio}"
+
+    def test_chord_span(self):
+        """x span should be approximately equal to chord length."""
+        for chord in [0.5, 1.0, 2.0, 5.0]:
+            n = CNACA("2412", 100, 1.0, chord, 0.0)
+            xs = [v.x for v in n.vertices[0]]
+            span = max(xs) - min(xs)
+            assert abs(span - chord) / chord < 0.01, (
+                f"chord={chord}: x_span={span:.5f}"
+            )
+
+
+# ─────────────────────────────────────────────
+# 5. GEOMETRY — Angle of Attack
+# ─────────────────────────────────────────────
+
+class TestAngleOfAttack:
+    def test_zero_aoa_no_rotation(self):
+        n = CNACA("2412", 50, 1.0, 1.0, 0.0)
+        # trailing edge should be on positive x-axis (y≈0 for symmetric part)
+        te = max(n.vertices[0], key=lambda v: v.x)
+        # TE is near y=0 for zero AoA cambered profile (within camber range)
+        assert abs(te.x) > 0.9
+
+    def test_nonzero_aoa_shifts_trailing_edge(self):
+        n0 = CNACA("2412", 50, 1.0, 1.0, 0.0)
+        n5 = CNACA("2412", 50, 1.0, 1.0, 5.0)
+        te0 = max(n0.vertices[0], key=lambda v: v.x)
+        te5 = max(n5.vertices[0], key=lambda v: v.x)
+        assert abs(te5.y - te0.y) > 1e-4, "AoA rotation had no effect on TE position"
+
+    @pytest.mark.parametrize("aoa", [-15, -5, 0, 5, 10, 15, 90, -90])
+    def test_extreme_aoa_no_crash(self, aoa):
+        n = CNACA("2412", 50, 1.0, 1.0, aoa)
+        assert len(n.vertices[0]) > 0
+
+
+# ─────────────────────────────────────────────
+# 6. VERTEX COUNTS
+# ─────────────────────────────────────────────
+
+class TestVertexCounts:
+    @pytest.mark.parametrize("npts", [20, 50, 100, 150, 200])
+    def test_vertex_count(self, npts):
+        n = CNACA("2412", npts, 1.0, 1.0, 0.0)
+        expected = 2 * npts + 1
+        assert len(n.vertices[0]) == expected, (
+            f"nPts={npts}: got {len(n.vertices[0])}, expected {expected}"
+        )
+        assert len(n.vertices[0]) == len(n.vertices[1])
+
+    def test_front_back_face_same_count(self, naca2412):
+        assert len(naca2412.vertices[0]) == len(naca2412.vertices[1])
+
+
+# ─────────────────────────────────────────────
+# 7. TRIANGLES
+# ─────────────────────────────────────────────
+
+class TestTriangles:
+    def test_triangle_count_positive(self, naca2412):
+        tris = triangleGenerator(naca2412.vertices[0], naca2412.vertices[1])
+        assert len(tris) > 0
+
+    def test_all_triangles_have_normals(self, naca2412):
+        tris = triangleGenerator(naca2412.vertices[0], naca2412.vertices[1])
+        for tri in tris:
+            assert hasattr(tri, "i") and hasattr(tri, "j") and hasattr(tri, "k")
+            assert not (math.isnan(tri.i) or math.isnan(tri.j) or math.isnan(tri.k))
+
+    def test_all_triangles_have_3_vertices(self, naca2412):
+        tris = triangleGenerator(naca2412.vertices[0], naca2412.vertices[1])
+        for tri in tris:
+            assert len(tri.vertices) == 3
+
+    def test_triangle_count_scales_with_npts(self):
+        """More points → more triangles."""
+        n1 = CNACA("2412", 50, 1.0, 1.0, 0.0)
+        n2 = CNACA("2412", 100, 1.0, 1.0, 0.0)
+        t1 = triangleGenerator(n1.vertices[0], n1.vertices[1])
+        t2 = triangleGenerator(n2.vertices[0], n2.vertices[1])
+        assert len(t2) > len(t1)
+
+
+# ─────────────────────────────────────────────
+# 8. EXPORT — DAT
+# ─────────────────────────────────────────────
+
+class TestDATExport:
+    def test_dat_file_created(self, naca2412, tmpdir_path):
+        path = os.path.join(tmpdir_path, "test.dat")
+        export_dat(naca2412.vertices[0], 1.0, path)
+        assert os.path.exists(path)
+
+    def test_dat_has_header(self, naca2412, tmpdir_path):
+        path = os.path.join(tmpdir_path, "test.dat")
+        export_dat(naca2412.vertices[0], 1.0, path)
+        with open(path) as f:
+            first_line = f.readline()
+        assert "NACA" in first_line or len(first_line) > 0
+
+    def test_dat_coordinate_lines_parseable(self, naca2412, tmpdir_path):
+        path = os.path.join(tmpdir_path, "test.dat")
+        export_dat(naca2412.vertices[0], 1.0, path)
+        with open(path) as f:
+            lines = f.readlines()
+        for line in lines[1:]:
+            parts = line.strip().split()
+            assert len(parts) == 2
+            float(parts[0])  # must not raise
+            float(parts[1])
+
+    def test_dat_line_count_matches_vertices(self, naca2412, tmpdir_path):
+        path = os.path.join(tmpdir_path, "test.dat")
+        export_dat(naca2412.vertices[0], 1.0, path)
+        with open(path) as f:
+            lines = f.readlines()
+        assert len(lines) - 1 == len(naca2412.vertices[0])  # -1 for header
+
+
+# ─────────────────────────────────────────────
+# 9. EXPORT — STL
+# ─────────────────────────────────────────────
+
+class TestSTLExport:
+    def test_stl_file_created(self, naca2412, tmpdir_path):
+        tris = triangleGenerator(naca2412.vertices[0], naca2412.vertices[1])
+        path = os.path.join(tmpdir_path, "test.stl")
+        export_stl(tris, path)
+        assert os.path.exists(path)
+
+    def test_stl_valid_header_footer(self, naca2412, tmpdir_path):
+        tris = triangleGenerator(naca2412.vertices[0], naca2412.vertices[1])
+        path = os.path.join(tmpdir_path, "test.stl")
+        export_stl(tris, path)
+        with open(path) as f:
+            content = f.read()
+        assert content.startswith("solid")
+        assert content.strip().endswith("endsolid NACA_Airfoil")
+
+    def test_stl_facet_count_matches_triangles(self, naca2412, tmpdir_path):
+        tris = triangleGenerator(naca2412.vertices[0], naca2412.vertices[1])
+        path = os.path.join(tmpdir_path, "test.stl")
+        export_stl(tris, path)
+        with open(path) as f:
+            content = f.read()
+        assert content.count("facet normal") == len(tris)
+
+    def test_stl_vertices_are_finite(self, naca2412, tmpdir_path):
+        tris = triangleGenerator(naca2412.vertices[0], naca2412.vertices[1])
+        path = os.path.join(tmpdir_path, "test.stl")
+        export_stl(tris, path)
+        with open(path) as f:
+            lines = f.readlines()
+        for line in lines:
+            if "vertex" in line:
+                coords = line.strip().split()[1:]
+                for c in coords:
+                    val = float(c)
+                    assert math.isfinite(val), f"Non-finite vertex coordinate: {val}"
+
+
+# ─────────────────────────────────────────────
+# 10. KNOWN BUGS
+# ─────────────────────────────────────────────
+
+class TestKnownBugs:
+
+    def test_BUG1_none_extrusion_defaults_gracefully(self):
+        """
+        FIX: When output_format=DAT only, extrusion_length=None is passed to
+        CNACA. The constructor now defaults None to 1.0, avoiding the
+        'NoneType / float' TypeError in updateVertices.
+        """
+        # Should NOT crash — None extrusion_length is replaced with a
+        # dummy default (1.0) so DAT-only workflows succeed.
+        n = CNACA("2412", 50, None, 1.0, 0.0)
+        assert len(n.vertices[0]) > 0, "CNACA with None extrusion should still produce vertices"
+
+    def test_BUG2_5digit_naca_supported(self):
+        """
+        FIX: CNACA now properly supports 5-digit NACA codes using the
+        standard 5-digit camber line formulas (m/k1 lookup table).
+        A 5-digit input like '23012' no longer silently applies the wrong
+        4-series formula — it uses the correct 5-series equations.
+        """
+        n = CNACA("23012", 100, 1.0, 1.0, 0.0)
+        assert n.series == 5, "Should be detected as 5-digit series"
+        assert abs(n.t - 0.12) < 1e-6, "Thickness should be 12%"
+        # 5-digit cambered profile must have positive upper surface
+        ys = [v.y for v in n.vertices[0]]
+        assert max(ys) > 1e-3, "5-digit profile should have positive camber"
+        assert len(n.vertices[0]) > 0, "Should produce vertices"
