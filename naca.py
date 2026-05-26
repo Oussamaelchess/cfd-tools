@@ -504,7 +504,7 @@ if __name__ == "__main__":
     print("GENERATING NACA PROFILE...")
     print("="*70 + "\n")
     
-    # Generate NACA profile
+    # Generate NACA profile 
     naca_profile = CNACA(naca_number, nPts, extrusion_length, chord_length, angle_of_attack)
     
     # Generate triangles for solid model
